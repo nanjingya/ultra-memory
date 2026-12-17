@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ultra-memory"
+version = "5.0.0"
+description = "Cross-Agent Local Cognitive Memory System — SQLite FTS5 + Hybrid RRF + Zero-Config Hooks + MCP"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "NanJingYa" }]
+keywords = ["ai", "agent", "memory", "mcp", "sqlite", "fts5", "claude-code", "cursor", "codex"]
+dependencies = []
+
+[project.optional-dependencies]
+local = ["fastembed>=0.3", "sqlite-vec>=0.1"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ultra-memory = "ultra_memory.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ultra_memory*"]

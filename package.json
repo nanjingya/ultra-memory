@@ -1,7 +1,7 @@
 {
   "name": "ultra-memory",
-  "version": "4.3.1",
-  "description": "超长会话记忆系统 — RRF多路融合+本地Cross-Encoder精排+Weibull衰减+三层记忆分级，支持所有LLM平台",
+  "version": "5.0.0",
+  "description": "Cross-Agent Local Cognitive Memory System — SQLite FTS5 + Hybrid RRF + Zero-Config Hooks + MCP",
   "keywords": [
     "ai",
     "memory",
@@ -62,22 +62,13 @@
     "ultra-memory-hook": "scripts/hook_capture.py"
   },
   "scripts": {
-    "test": "python3 -m unittest tests.test_core -v && python3 test_e2e.py",
-    "start": "node scripts/mcp-server.js",
-    "server": "python3 platform/server.py"
+    "test": "python3 -m unittest discover -s tests -v",
+    "start": "python3 -m ultra_memory mcp",
+    "server": "python3 -m ultra_memory mcp --http --port 3200"
   },
   "engines": {
     "node": ">=18.0.0",
-    "python": ">=3.8.0"
-  },
-  "optionalDependencies": {
-    "pdfminer.six": "*",
-    "pytesseract": "*",
-    "whisper": "*",
-    "python-docx": "*"
-  },
-  "peerDependencies": {
-    "langchain": ">=0.1.0"
+    "python": ">=3.10.0"
   },
   "os": [
     "darwin",
@@ -85,10 +76,9 @@
     "win32"
   ],
   "files": [
+    "ultra_memory/",
+    "pyproject.toml",
     "scripts/",
-    "scripts/multimodal/",
-    "platform/",
-    "integrations/",
     ".claude/settings.json",
     "SKILL.md",
     "README.md",
