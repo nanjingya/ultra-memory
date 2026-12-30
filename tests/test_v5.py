@@ -678,6 +678,58 @@ class TestUltraMemoryV5(unittest.TestCase):
         self.assertEqual(lg.get_latest("thread_1"), {"step": "execute"})
         self.assertIn("thread_1", lg.list_threads())
 
+    def test_platform_rest_server_v53_and_legacy_shims(self) -> None:
+        import importlib.util
+        import threading
+        import urllib.error
+        import urllib.request
+
+        srv_path = Path(__file__).resolve().parent.parent / "platform" / "server.py"
+        spec = importlib.util.spec_from_file_location("umem_platform_srv", srv_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        try:
+            srv = mod.create_platform_server("127.0.0.1", 0, engine=self.engine, bearer_token="sec_tok")
+        except PermissionError:
+            self.skipTest("Loopback bind disallowed in current sandbox")
+
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Unauthorized without Bearer token -> 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/tools", timeout=3)
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+
+            # 2. Authorized OpenAI tools schema + v5.3 tool invocation + legacy v4 shim
+            headers = {"Authorization": "Bearer sec_tok", "Content-Type": "application/json"}
+            req_tools = urllib.request.Request(f"http://127.0.0.1:{port}/tools?format=openai", headers=headers)
+            with urllib.request.urlopen(req_tools, timeout=3) as r:
+                tools_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(tools_data["tools"]), 11)
+
+            req_legacy = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tools/memory_init",
+                data=json.dumps({"project": "plat_demo"}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req_legacy, timeout=3) as r2:
+                init_out = json.loads(r2.read().decode("utf-8"))
+                self.assertTrue(init_out["success"])
+                self.assertEqual(init_out["output"]["scope"], "project:plat_demo")
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or isinstance(getattr(exc, "reason", None), PermissionError):
+                self.skipTest("Loopback connect disallowed in current sandbox")
+            raise
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_mcp_handler_tools_and_resources(self) -> None:
         handler = MCPHandler(self.engine)
 

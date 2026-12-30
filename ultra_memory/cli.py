@@ -138,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--days", type=int, default=90)
     p_gc.add_argument("--apply", action="store_true", help="Actually delete (default is dry-run)")
 
+    # scorecard (1-command live platform benchmark & 10-dimension competitor comparison)
+    p_sc = sub.add_parser("scorecard", help="Run live platform benchmarks & 10-dimension competitor scorecard")
+    p_sc.add_argument("--locomo", help="Optional path to official locomo10.json")
+    p_sc.add_argument("--json", action="store_true", help="Output raw JSON")
+
     return parser
 
 
@@ -145,11 +150,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # Fast path for install & async hooks: avoid opening SQLite unnecessarily
+    # Fast path for install, scorecard & async hooks: avoid opening default SQLite unnecessarily
     if args.command == "install":
         res = install_agent_configs(target=args.target, dry_run=args.dry_run)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "scorecard":
+        from benchmarks.scorecard import main as scorecard_main
+
+        sc_argv: list[str] = []
+        if args.locomo:
+            sc_argv.extend(["--locomo", args.locomo])
+        if args.json:
+            sc_argv.append("--json")
+        return scorecard_main(sc_argv)
 
     if args.command == "hook":
         use_async = should_run_async(args.event, force_sync=getattr(args, "sync", False))

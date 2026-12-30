@@ -1,225 +1,343 @@
-{
-  "function_declarations": [
-    {
-      "name": "memory_init",
-      "description": "Initialize ultra-memory session. Call at conversation start to create three-layer memory structure and inject historical context.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "project": {
-            "type": "STRING",
-            "description": "Project name (default: 'default')"
-          },
-          "resume": {
-            "type": "BOOLEAN",
-            "description": "Try to resume the most recent session for this project"
-          }
-        }
-      }
-    },
-    {
-      "name": "memory_status",
-      "description": "Query current session status: operation count, last milestone, context pressure level (low/medium/high/critical). Use to decide when to compress.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "session_id": {
-            "type": "STRING",
-            "description": "Session ID returned by memory_init"
-          }
-        },
-        "required": [
-          "session_id"
-        ]
-      }
-    },
-    {
-      "name": "memory_log",
-      "description": "Record an operation to the current session log (Layer 1). Call after every significant action: file write, bash command, tool call, decision, error, or milestone.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "session_id": {
-            "type": "STRING",
-            "description": "Current session ID"
-          },
-          "op_type": {
-            "type": "STRING",
-            "description": "Operation type: one of tool_call, file_write, file_read, bash_exec, reasoning, user_instruction, decision, error, milestone"
-          },
-          "summary": {
-            "type": "STRING",
-            "description": "Operation summary (under 50 words)"
-          },
-          "detail": {
-            "type": "OBJECT",
-            "description": "Detail fields (optional). Special sub-fields: profile_update {key:value} triggers profile conflict detection; knowledge_entry {title,content} triggers knowledge conflict detection; path for file ops; cmd for bash ops"
-          },
-          "tags": {
-            "type": "ARRAY",
-            "items": {
-              "type": "STRING"
+[
+  {
+    "function_declarations": [
+      {
+        "name": "memory_remember",
+        "description": "Store a durable, high-signal memory (architecture decision, bug lesson, user preference, or project fact). Automatically detects project scope from Git/cwd, deduplicates, and resolves conflicts.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "content": {
+              "type": "string",
+              "description": "Memory content to store"
             },
-            "description": "Tag list (optional, auto-generated if omitted)"
-          }
-        },
-        "required": [
-          "session_id",
-          "op_type",
-          "summary"
-        ]
-      }
-    },
-    {
-      "name": "memory_recall",
-      "description": "Retrieve relevant records from all memory layers (ops log, summary, semantic, entity index). Use when you need to recall past work, decisions, or errors.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "session_id": {
-            "type": "STRING",
-            "description": "Current session ID"
-          },
-          "query": {
-            "type": "STRING",
-            "description": "Search keywords (Chinese or English)"
-          },
-          "top_k": {
-            "type": "NUMBER",
-            "description": "Number of results to return (default: 5)"
-          }
-        },
-        "required": [
-          "session_id",
-          "query"
-        ]
-      }
-    },
-    {
-      "name": "memory_summarize",
-      "description": "Trigger summary compression of the current session (compresses ops log into summary.md). Call when context pressure is high or critical, or every ~50 operations.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "session_id": {
-            "type": "STRING",
-            "description": "Current session ID"
-          },
-          "force": {
-            "type": "BOOLEAN",
-            "description": "Force compression even if operation count is low"
-          }
-        },
-        "required": [
-          "session_id"
-        ]
-      }
-    },
-    {
-      "name": "memory_restore",
-      "description": "Restore the last session context for a project. Use at conversation start to continue a previous task across days.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "project": {
-            "type": "STRING",
-            "description": "Project name (default: 'default')"
-          },
-          "verbose": {
-            "type": "BOOLEAN",
-            "description": "Show detailed operation records"
-          }
-        }
-      }
-    },
-    {
-      "name": "memory_profile",
-      "description": "Read or update user profile (tech stack, preferences, project list). Persist user-level preferences across all sessions.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "action": {
-            "type": "STRING",
-            "description": "Operation type: read or update"
-          },
-          "updates": {
-            "type": "OBJECT",
-            "description": "Fields to update (required when action=update)"
-          }
-        },
-        "required": [
-          "action"
-        ]
-      }
-    },
-    {
-      "name": "memory_entities",
-      "description": "Query structured entity index (functions, files, dependencies, decisions, errors). Use for precise questions like 'which functions were used', 'which packages were installed', 'what decisions were made'.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "entity_type": {
-            "type": "STRING",
-            "description": "Entity type filter: function, file, dependency, decision, error, class, or all (no filter)"
-          },
-          "query": {
-            "type": "STRING",
-            "description": "Search keyword (optional, empty returns all of that type)"
-          },
-          "top_k": {
-            "type": "NUMBER",
-            "description": "Number of results to return (default: 10)"
-          }
-        }
-      }
-    },
-    {
-      "name": "memory_extract_entities",
-      "description": "Re-extract all structured entities from a session's ops log. Use to repair or initialize the entity index.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "session_id": {
-            "type": "STRING",
-            "description": "Session ID"
-          }
-        },
-        "required": [
-          "session_id"
-        ]
-      }
-    },
-    {
-      "name": "memory_knowledge_add",
-      "description": "Append important information to the knowledge base for future retrieval. Use when: solving a tricky bug, making a key tech decision, discovering a tool usage tip, or completing a reusable code pattern.",
-      "parameters": {
-        "type": "OBJECT",
-        "properties": {
-          "title": {
-            "type": "STRING",
-            "description": "Knowledge title (max 100 chars)"
-          },
-          "content": {
-            "type": "STRING",
-            "description": "Knowledge content (max 200 chars)"
-          },
-          "project": {
-            "type": "STRING",
-            "description": "Associated project name (default: 'default')"
-          },
-          "tags": {
-            "type": "ARRAY",
-            "items": {
-              "type": "STRING"
+            "title": {
+              "type": "string",
+              "description": "Short title (<=80 chars, optional)"
             },
-            "description": "Tag list (optional)"
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "lesson",
+                "preference",
+                "fact",
+                "entity",
+                "episode",
+                "op"
+              ],
+              "default": "fact",
+              "description": "Memory category: decision, lesson, preference, fact, entity, episode"
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Optional tags"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional scope (auto-detected from Git repo if omitted)"
+            },
+            "source_agent": {
+              "type": "string",
+              "description": "Originating agent name (e.g. claude-code, cursor, codex)"
+            }
+          },
+          "required": [
+            "content"
+          ]
+        }
+      },
+      {
+        "name": "memory_recall",
+        "description": "Search memories using hybrid RRF (SQLite FTS5 + optional vector + Weibull decay + importance). Searches both current project scope and global scope by default.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search query (Chinese or English)"
+            },
+            "top_k": {
+              "type": "integer",
+              "default": 8,
+              "description": "Max results to return"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "lesson",
+                "preference",
+                "fact",
+                "entity",
+                "episode",
+                "op"
+              ],
+              "description": "Optional filter by kind"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional scope override"
+            },
+            "include_global": {
+              "type": "boolean",
+              "default": true,
+              "description": "Include global memories"
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      },
+      {
+        "name": "memory_consolidate",
+        "description": "Extract and store durable decisions, lessons, and preferences from a raw summary or transcript.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "description": "Raw conversation summary or notes"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional scope override"
+            },
+            "source_agent": {
+              "type": "string",
+              "description": "Originating agent name"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      },
+      {
+        "name": "memory_profile",
+        "description": "Read or update user/project preferences (with automatic conflict tracking).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "get",
+                "set"
+              ],
+              "default": "get"
+            },
+            "key": {
+              "type": "string",
+              "description": "Preference key (required for action=set)"
+            },
+            "value": {
+              "type": "string",
+              "description": "Preference value (required for action=set)"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Scope ('global' by default for set)"
+            }
           }
-        },
-        "required": [
-          "title",
-          "content"
-        ]
+        }
+      },
+      {
+        "name": "memory_context",
+        "description": "Get a concise, token-budget-aware Markdown brief of current project decisions, lessons, and preferences (with stale code-drift warnings).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "description": "Optional scope override"
+            },
+            "max_items": {
+              "type": "integer",
+              "default": 12
+            },
+            "token_budget": {
+              "type": "integer",
+              "default": 1200,
+              "description": "Maximum token budget for packed context"
+            }
+          }
+        }
+      },
+      {
+        "name": "memory_forget",
+        "description": "Delete an outdated or incorrect memory by ID (also cleans up associated graph edges).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Memory record ID (e.g. mem_xxxxxxxxxxxx)"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      {
+        "name": "memory_update",
+        "description": "Update an existing memory in place by ID while preserving its ID, access history, and refreshing embeddings/graph edges.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Memory record ID to update"
+            },
+            "title": {
+              "type": "string",
+              "description": "Updated title (optional)"
+            },
+            "content": {
+              "type": "string",
+              "description": "Updated content (optional)"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "lesson",
+                "preference",
+                "fact",
+                "entity",
+                "episode",
+                "op"
+              ],
+              "description": "Updated kind (optional)"
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Updated tags (optional)"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      {
+        "name": "memory_stats",
+        "description": "Show memory statistics, active scopes, and storage path.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "description": "Optional scope filter"
+            }
+          }
+        }
+      },
+      {
+        "name": "memory_graph_query",
+        "description": "Query & reason over the 4-Timestamp Bi-Temporal & Causal Knowledge Graph: modes include 'edges' (bi-temporal lookup), 'path' (BFS shortest path between entity & target), 'causes' (multi-hop root-cause & fix lineage), 'timeline' (chronological history), and 'alias' (register alias).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "edges",
+                "path",
+                "causes",
+                "timeline",
+                "alias"
+              ],
+              "default": "edges"
+            },
+            "entity": {
+              "type": "string",
+              "description": "Source/subject entity name (or alias when mode=alias)"
+            },
+            "target": {
+              "type": "string",
+              "description": "Target entity (for mode=path) or canonical name (for mode=alias)"
+            },
+            "as_of": {
+              "type": "number",
+              "description": "Optional system transaction timestamp"
+            },
+            "event_as_of": {
+              "type": "number",
+              "description": "Optional real-world event timestamp"
+            },
+            "edge_type": {
+              "type": "string",
+              "enum": [
+                "relation",
+                "causal"
+              ],
+              "description": "Filter by relation or causal edge"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional scope override"
+            },
+            "limit": {
+              "type": "integer",
+              "default": 30
+            }
+          }
+        }
+      },
+      {
+        "name": "memory_compile_rules",
+        "description": "Compile high-confidence preferences, decisions, and bug lessons into reusable procedural rules (Markdown), optionally writing idempotently into AGENTS.md or CLAUDE.md.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "description": "Optional scope override"
+            },
+            "target_file": {
+              "type": "string",
+              "description": "Optional path to inject managed rules block (e.g. AGENTS.md)"
+            },
+            "max_rules": {
+              "type": "integer",
+              "default": 20
+            },
+            "exclude_stale": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      },
+      {
+        "name": "memory_sync",
+        "description": "Conflict-free (CRDT / LWW + tombstone) multi-device & team sync via a shared Git / Cloud folder, with optional authenticated passphrase encryption.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "sync_dir": {
+              "type": "string",
+              "description": "Directory path for bidirectional sync bundle"
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional scope filter"
+            }
+          },
+          "required": [
+            "sync_dir"
+          ]
+        }
       }
-    }
-  ]
-}
+    ]
+  }
+]
