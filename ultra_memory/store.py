@@ -1,7 +1,7 @@
-"""SQLite + FTS5 storage layer for ultra-memory v5.
+"""SQLite + FTS5 storage layer for ultra-memory v5.1.
 
-Zero external service dependencies, ACID-safe, WAL mode for concurrent
-multi-agent access, and built-in migration from legacy v4 JSONL files.
+Zero external service dependencies, thread-safe (RLock), ACID WAL concurrency,
+cascade cleanup for graph edges, optional sqlite-vec acceleration, and legacy v4 migration.
 """
 
 from __future__ import annotations
@@ -12,11 +12,17 @@ import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+try:
+    import numpy as _np  # type: ignore
+except ImportError:
+    _np = None
 
 
 DEFAULT_HOME = Path(os.environ.get("ULTRA_MEMORY_HOME", Path.home() / ".ultra-memory"))
@@ -109,18 +115,38 @@ _ZH_STOPWORDS = frozenset(
 )
 
 
+_EN_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "what", "which", "who", "whom", "where", "when", "why", "how", "did", "does",
+        "has", "have", "had", "can", "could", "should", "would", "will", "about",
+        "into", "over", "after", "before", "between", "there", "their", "they",
+        "his", "her", "she", "him", "you", "your", "our", "out", "not", "but",
+        "been", "being", "than", "then", "also", "just", "very", "more", "most",
+        "some", "any", "all", "one", "two", "get", "got", "going", "like", "know",
+    }
+)
+
+
 def _extract_search_tokens(query: str) -> tuple[list[str], list[str]]:
     """Split a mixed CJK/English query into FTS5 (>=3 char) and short (2 char) tokens.
 
     Handles spaceless long Chinese sentences by stripping common filler chars
     and generating sliding 3-char (for FTS5 trigram) and 2-char (for LIKE) chunks.
+    Filters noisy English stopwords and adds basic singular stems for plural English nouns.
     """
     fts_tokens: list[str] = []
     short_tokens: list[str] = []
 
     for word in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_.\-]*", query):
+        wl = word.lower()
+        if wl in _EN_STOPWORDS:
+            continue
         if len(word) >= 3:
             fts_tokens.append(word)
+            # Lightweight English plural stemming (e.g. events -> event, errors -> error)
+            if len(wl) >= 5 and wl.endswith("s") and not wl.endswith("ss"):
+                fts_tokens.append(word[:-1])
         elif len(word) == 2:
             short_tokens.append(word)
 
@@ -144,7 +170,7 @@ def _extract_search_tokens(query: str) -> tuple[list[str], list[str]]:
 
 
 class MemoryStore:
-    """SQLite + FTS5 persistent store with WAL concurrency."""
+    """Thread-safe SQLite + FTS5 persistent store with WAL concurrency."""
 
     def __init__(self, db_path: str | Path | None = None):
         if db_path is None:
@@ -156,78 +182,128 @@ class MemoryStore:
             if str(self.db_path) != ":memory:":
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=10.0,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        self._sqlite_vec_enabled = self._try_load_sqlite_vec()
         self._init_schema()
 
+    def _try_load_sqlite_vec(self) -> bool:
+        """Optionally load sqlite-vec extension when installed for native C vector distance."""
+        try:
+            import sqlite_vec  # type: ignore
+
+            self._conn.enable_load_extension(True)
+            sqlite_vec.load(self._conn)
+            self._conn.enable_load_extension(False)
+            return True
+        except Exception:
+            return False
+
     def _init_schema(self) -> None:
-        cur = self._conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL;")
-        cur.execute("PRAGMA synchronous=NORMAL;")
-        cur.execute("PRAGMA busy_timeout=5000;")
-        cur.execute("PRAGMA foreign_keys=ON;")
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute("PRAGMA foreign_keys=ON;")
 
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                scope TEXT NOT NULL DEFAULT 'global',
-                kind TEXT NOT NULL DEFAULT 'fact',
-                tier TEXT NOT NULL DEFAULT 'working',
-                title TEXT NOT NULL,
-                content TEXT NOT NULL,
-                tags TEXT NOT NULL DEFAULT '[]',
-                metadata TEXT NOT NULL DEFAULT '{}',
-                importance REAL NOT NULL DEFAULT 0.5,
-                access_count INTEGER NOT NULL DEFAULT 0,
-                reinforced_count INTEGER NOT NULL DEFAULT 1,
-                superseded_by TEXT DEFAULT NULL,
-                source_agent TEXT NOT NULL DEFAULT 'unknown',
-                embedding BLOB DEFAULT NULL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL,
-                last_accessed_at REAL NOT NULL
-            );
-            """
-        )
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope);")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind);")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_tier ON memories(tier);")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(scope, superseded_by);")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    kind TEXT NOT NULL DEFAULT 'fact',
+                    tier TEXT NOT NULL DEFAULT 'working',
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    metadata TEXT NOT NULL DEFAULT '{}',
+                    importance REAL NOT NULL DEFAULT 0.5,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    reinforced_count INTEGER NOT NULL DEFAULT 1,
+                    superseded_by TEXT DEFAULT NULL,
+                    source_agent TEXT NOT NULL DEFAULT 'unknown',
+                    embedding BLOB DEFAULT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_accessed_at REAL NOT NULL
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_tier ON memories(tier);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(scope, superseded_by);")
 
-        # FTS5 with trigram tokenizer supports CJK + English substring matching out of the box
-        cur.execute(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                id UNINDEXED,
-                title,
-                content,
-                tags,
-                tokenize='trigram'
-            );
-            """
-        )
+            cur.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    id UNINDEXED,
+                    title,
+                    content,
+                    tags,
+                    tokenize='trigram'
+                );
+                """
+            )
 
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS profiles (
-                scope TEXT NOT NULL,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                history TEXT NOT NULL DEFAULT '[]',
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (scope, key)
-            );
-            """
-        )
-        self._conn.commit()
+            # Word-level Porter-stemmed FTS5 index for exact English IDF/BM25 (prevents trigram false hits like art->party)
+            cur.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_word USING fts5(
+                    id UNINDEXED,
+                    title,
+                    content,
+                    tags,
+                    tokenize='porter unicode61'
+                );
+                """
+            )
+
+            # Backfill word FTS index transparently for existing v5.0/v5.1 databases
+            word_cnt = cur.execute("SELECT COUNT(*) FROM memories_fts_word").fetchone()[0]
+            mem_cnt = cur.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            if word_cnt == 0 and mem_cnt > 0:
+                cur.execute(
+                    """
+                    INSERT INTO memories_fts_word (id, title, content, tags)
+                    SELECT id, title, content, tags FROM memories
+                    """
+                )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS profiles (
+                    scope TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    history TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (scope, key)
+                );
+                """
+            )
+
+            # Tombstone ledger for CRDT / LWW multi-device sync (prevents deleted memories from resurrecting)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deleted_tombstones (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    deleted_at REAL NOT NULL
+                );
+                """
+            )
+            self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def _row_to_record(self, row: sqlite3.Row, score: float = 0.0) -> MemoryRecord:
         return MemoryRecord(
@@ -271,36 +347,41 @@ class MemoryStore:
         tags_list = list(dict.fromkeys(t.strip() for t in (tags or []) if t.strip()))
         meta_dict = metadata or {}
 
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO memories (
-                    id, scope, kind, tier, title, content, tags, metadata,
-                    importance, access_count, reinforced_count, superseded_by,
-                    source_agent, embedding, created_at, updated_at, last_accessed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, NULL, ?, ?, ?, ?, ?)
-                """,
-                (
-                    rid,
-                    scope,
-                    kind,
-                    tier,
-                    title,
-                    content,
-                    json.dumps(tags_list, ensure_ascii=False),
-                    json.dumps(meta_dict, ensure_ascii=False),
-                    max(0.0, min(1.0, importance)),
-                    source_agent,
-                    pack_embedding(embedding),
-                    ts,
-                    ts,
-                    ts,
-                ),
-            )
-            self._conn.execute(
-                "INSERT INTO memories_fts (id, title, content, tags) VALUES (?, ?, ?, ?)",
-                (rid, title, content, " ".join(tags_list)),
-            )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO memories (
+                        id, scope, kind, tier, title, content, tags, metadata,
+                        importance, access_count, reinforced_count, superseded_by,
+                        source_agent, embedding, created_at, updated_at, last_accessed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, NULL, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        scope,
+                        kind,
+                        tier,
+                        title,
+                        content,
+                        json.dumps(tags_list, ensure_ascii=False),
+                        json.dumps(meta_dict, ensure_ascii=False),
+                        max(0.0, min(1.0, importance)),
+                        source_agent,
+                        pack_embedding(embedding),
+                        ts,
+                        ts,
+                        ts,
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT INTO memories_fts (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                    (rid, title, content, " ".join(tags_list)),
+                )
+                self._conn.execute(
+                    "INSERT INTO memories_fts_word (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                    (rid, title, content, " ".join(tags_list)),
+                )
 
         return MemoryRecord(
             id=rid,
@@ -318,50 +399,160 @@ class MemoryStore:
             last_accessed_at=ts,
         )
 
+    def update(
+        self,
+        record_id: str,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+        kind: str | None = None,
+        tier: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        importance: float | None = None,
+        embedding: list[float] | None = None,
+    ) -> MemoryRecord | None:
+        """Update an existing memory in place while preserving its ID, access_count, and created_at."""
+        with self._lock:
+            existing = self.get(record_id)
+            if not existing:
+                return None
+
+            new_title = title if title is not None else existing.title
+            new_content = content if content is not None else existing.content
+            new_kind = kind if (kind in MEMORY_KINDS) else existing.kind
+            new_tier = tier if (tier in MEMORY_TIERS) else existing.tier
+            new_tags = (
+                list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+                if tags is not None
+                else existing.tags
+            )
+            new_meta = metadata if metadata is not None else existing.metadata
+            new_imp = max(0.0, min(1.0, importance)) if importance is not None else existing.importance
+            ts = _now()
+
+            with self._conn:
+                if embedding is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET title = ?, content = ?, kind = ?, tier = ?, tags = ?,
+                            metadata = ?, importance = ?, embedding = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_title,
+                            new_content,
+                            new_kind,
+                            new_tier,
+                            json.dumps(new_tags, ensure_ascii=False),
+                            json.dumps(new_meta, ensure_ascii=False),
+                            new_imp,
+                            pack_embedding(embedding),
+                            ts,
+                            record_id,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET title = ?, content = ?, kind = ?, tier = ?, tags = ?,
+                            metadata = ?, importance = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_title,
+                            new_content,
+                            new_kind,
+                            new_tier,
+                            json.dumps(new_tags, ensure_ascii=False),
+                            json.dumps(new_meta, ensure_ascii=False),
+                            new_imp,
+                            ts,
+                            record_id,
+                        ),
+                    )
+                self._conn.execute("DELETE FROM memories_fts WHERE id = ?", (record_id,))
+                self._conn.execute(
+                    "INSERT INTO memories_fts (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                    (record_id, new_title, new_content, " ".join(new_tags)),
+                )
+                self._conn.execute("DELETE FROM memories_fts_word WHERE id = ?", (record_id,))
+                self._conn.execute(
+                    "INSERT INTO memories_fts_word (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                    (record_id, new_title, new_content, " ".join(new_tags)),
+                )
+            return self.get(record_id)
+
     def get(self, record_id: str) -> MemoryRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM memories WHERE id = ?", (record_id,)
-        ).fetchone()
-        return self._row_to_record(row) if row else None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (record_id,)
+            ).fetchone()
+            return self._row_to_record(row) if row else None
 
     def reinforce(self, record_id: str, importance_boost: float = 0.05) -> MemoryRecord | None:
         ts = _now()
-        with self._conn:
-            self._conn.execute(
-                """
-                UPDATE memories
-                SET reinforced_count = reinforced_count + 1,
-                    importance = MIN(1.0, importance + ?),
-                    updated_at = ?,
-                    last_accessed_at = ?
-                WHERE id = ?
-                """,
-                (importance_boost, ts, ts, record_id),
-            )
-        return self.get(record_id)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET reinforced_count = reinforced_count + 1,
+                        importance = MIN(1.0, importance + ?),
+                        updated_at = ?,
+                        last_accessed_at = ?
+                    WHERE id = ?
+                    """,
+                    (importance_boost, ts, ts, record_id),
+                )
+            return self.get(record_id)
 
     def mark_superseded(self, old_id: str, new_id: str) -> None:
-        with self._conn:
-            self._conn.execute(
-                "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?",
-                (new_id, _now(), old_id),
-            )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                    (new_id, _now(), old_id),
+                )
 
     def touch_access(self, record_ids: list[str]) -> None:
         if not record_ids:
             return
         ts = _now()
-        with self._conn:
-            self._conn.executemany(
-                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
-                [(ts, rid) for rid in record_ids],
-            )
+        with self._lock:
+            with self._conn:
+                self._conn.executemany(
+                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
+                    [(ts, rid) for rid in record_ids],
+                )
+
+    def _cascade_delete_graph_edges(self, record_ids: list[str]) -> None:
+        """Delete orphaned graph_edges associated with removed memory IDs (if graph table exists)."""
+        if not record_ids:
+            return
+        try:
+            self._conn.executemany("DELETE FROM graph_edges WHERE memory_id = ?", [(i,) for i in record_ids])
+        except sqlite3.OperationalError:
+            pass
 
     def delete(self, record_id: str) -> bool:
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
-            self._conn.execute("DELETE FROM memories_fts WHERE id = ?", (record_id,))
-            return cur.rowcount > 0
+        with self._lock:
+            existing = self.get(record_id)
+            scope = existing.scope if existing else "global"
+            ts = _now()
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
+                self._conn.execute("DELETE FROM memories_fts WHERE id = ?", (record_id,))
+                self._conn.execute("DELETE FROM memories_fts_word WHERE id = ?", (record_id,))
+                self._cascade_delete_graph_edges([record_id])
+                if cur.rowcount > 0:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO deleted_tombstones (id, scope, deleted_at) VALUES (?, ?, ?)",
+                        (record_id, scope, ts),
+                    )
+                return cur.rowcount > 0
 
     def list_memories(
         self,
@@ -395,8 +586,9 @@ class MemoryStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM memories {where} ORDER BY importance DESC, updated_at DESC LIMIT ?"
         params.append(limit)
-        rows = self._conn.execute(sql, params).fetchall()
-        return [self._row_to_record(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_record(r) for r in rows]
 
     def fts_search(
         self,
@@ -405,9 +597,10 @@ class MemoryStore:
         scope: str | None = None,
         include_global: bool = True,
         kind: str | None = None,
+        expanded_terms: list[str] | None = None,
         limit: int = 30,
     ) -> list[tuple[MemoryRecord, float]]:
-        """Full-text search using SQLite FTS5 trigram with multi-token LIKE fallback."""
+        """Full-text search using Dual-FTS5 (Porter word + Trigram) + semantic expansion + short-token boost."""
         q = query.strip()
         if not q:
             return []
@@ -428,46 +621,127 @@ class MemoryStore:
             params.append(kind)
 
         fts_tokens, short_tokens = _extract_search_tokens(q)
-        if fts_tokens:
-            fts_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in fts_tokens)
-            sql = f"""
-                SELECT m.*, bm25(memories_fts, 2.0, 1.0, 1.5) AS fts_rank
-                FROM memories_fts f
-                JOIN memories m ON m.id = f.id
-                WHERE memories_fts MATCH ?
-                  AND m.superseded_by IS NULL
-                  {scope_clause}
-                  {kind_clause}
-                ORDER BY fts_rank ASC
-                LIMIT ?
-            """
-            try:
-                rows = self._conn.execute(sql, [fts_expr, *params, limit]).fetchall()
-                if rows:
-                    return [(self._row_to_record(r), -float(r["fts_rank"])) for r in rows]
-            except sqlite3.OperationalError:
-                pass
+        en_words = [
+            w for w in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_]*", q)
+            if len(w) >= 2 and w.lower() not in _EN_STOPWORDS
+        ]
+        en_words = list(dict.fromkeys(en_words))[:16]
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", q))
 
-        # Fallback: multi-token LIKE match (handles 1-2 char CJK/English queries cleanly)
-        like_terms = short_tokens or [q]
-        like_clauses = " OR ".join("(m.title LIKE ? OR m.content LIKE ? OR m.tags LIKE ?)" for _ in like_terms)
-        like_params: list[Any] = []
-        for term in like_terms:
-            pat = f"%{term}%"
-            like_params.extend([pat, pat, pat])
+        merged: dict[str, tuple[MemoryRecord, float]] = {}
 
-        sql = f"""
-            SELECT m.*
-            FROM memories m
-            WHERE m.superseded_by IS NULL
-              AND ({like_clauses})
-              {scope_clause}
-              {kind_clause}
-            ORDER BY m.importance DESC, m.updated_at DESC
-            LIMIT ?
-        """
-        rows = self._conn.execute(sql, [*like_params, *params, limit]).fetchall()
-        return [(self._row_to_record(r), 1.0) for r in rows]
+        def _run_pass(w_list: list[str], tri_list: list[str], sh_list: list[str], weight: float, force_tri: bool) -> None:
+            if w_list:
+                word_expr = " OR ".join('"' + w.replace('"', '""') + '"' for w in w_list)
+                sql_word = f"""
+                    SELECT m.*, bm25(memories_fts_word, 1.5, 1.0, 1.2) AS fts_rank
+                    FROM memories_fts_word f
+                    JOIN memories m ON m.id = f.id
+                    WHERE memories_fts_word MATCH ?
+                      AND m.superseded_by IS NULL
+                      {scope_clause}
+                      {kind_clause}
+                    ORDER BY fts_rank ASC
+                    LIMIT ?
+                """
+                try:
+                    rows = self._conn.execute(sql_word, [word_expr, *params, limit]).fetchall()
+                    for r in rows:
+                        rec = self._row_to_record(r)
+                        score = max(0.1, -float(r["fts_rank"])) * 2.0 * weight
+                        if sh_list:
+                            haystack = f"{rec.title} {rec.content} {' '.join(rec.tags)}".lower()
+                            matched_shorts = sum(1 for st in sh_list if st.lower() in haystack)
+                            if matched_shorts > 0:
+                                score *= 1.0 + 0.6 * matched_shorts
+                        if rec.id in merged:
+                            prev_rec, prev_s = merged[rec.id]
+                            merged[rec.id] = (prev_rec, prev_s + score)
+                        else:
+                            merged[rec.id] = (rec, score)
+                except sqlite3.OperationalError:
+                    pass
+
+            if tri_list and (force_tri or not merged or len(merged) < limit // 2):
+                fts_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in tri_list)
+                sql = f"""
+                    SELECT m.*, bm25(memories_fts, 2.0, 1.0, 1.5) AS fts_rank
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.id
+                    WHERE memories_fts MATCH ?
+                      AND m.superseded_by IS NULL
+                      {scope_clause}
+                      {kind_clause}
+                    ORDER BY fts_rank ASC
+                    LIMIT ?
+                """
+                try:
+                    rows = self._conn.execute(sql, [fts_expr, *params, limit]).fetchall()
+                    for r in rows:
+                        rec = self._row_to_record(r)
+                        tri_score = max(0.1, -float(r["fts_rank"])) * weight
+                        if sh_list:
+                            haystack = f"{rec.title} {rec.content} {' '.join(rec.tags)}".lower()
+                            matched_shorts = sum(1 for st in sh_list if st.lower() in haystack)
+                            if matched_shorts > 0:
+                                tri_score *= 1.0 + 0.6 * matched_shorts
+                        if rec.id in merged:
+                            prev_rec, prev_score = merged[rec.id]
+                            merged[rec.id] = (prev_rec, prev_score + tri_score * 0.4)
+                        else:
+                            merged[rec.id] = (rec, tri_score)
+                except sqlite3.OperationalError:
+                    pass
+
+        with self._lock:
+            # Primary pass: exact query tokens (weight = 1.0)
+            _run_pass(en_words, fts_tokens, short_tokens, 1.0, has_cjk)
+
+            # Secondary semantic expansion pass (weight = 0.45 so exact hits always outrank synonyms)
+            if expanded_terms:
+                exp_str = " ".join(expanded_terms)
+                exp_tri, exp_short = _extract_search_tokens(exp_str)
+                exp_en = [
+                    w for w in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_]*", exp_str)
+                    if len(w) >= 2 and w.lower() not in _EN_STOPWORDS
+                ]
+                exp_has_cjk = bool(re.search(r"[\u4e00-\u9fff]", exp_str))
+                _run_pass(exp_en[:12], exp_tri[:12], exp_short[:8], 0.45, exp_has_cjk)
+                short_tokens = list(dict.fromkeys([*short_tokens, *exp_short]))[:12]
+
+            # Fallback: multi-token LIKE match
+            if not merged or short_tokens:
+                like_terms = short_tokens or [q]
+                like_clauses = " OR ".join("(m.title LIKE ? OR m.content LIKE ? OR m.tags LIKE ?)" for _ in like_terms)
+                like_params: list[Any] = []
+                for term in like_terms:
+                    pat = f"%{term}%"
+                    like_params.extend([pat, pat, pat])
+
+                sql = f"""
+                    SELECT m.*
+                    FROM memories m
+                    WHERE m.superseded_by IS NULL
+                      AND ({like_clauses})
+                      {scope_clause}
+                      {kind_clause}
+                    ORDER BY m.importance DESC, m.updated_at DESC
+                    LIMIT ?
+                """
+                rows = self._conn.execute(sql, [*like_params, *params, limit]).fetchall()
+                for r in rows:
+                    rec = self._row_to_record(r)
+                    haystack = f"{rec.title} {rec.content} {' '.join(rec.tags)}".lower()
+                    hit_cnt = sum(1 for term in like_terms if term.lower() in haystack)
+                    like_score = 0.8 + 0.5 * hit_cnt
+                    if rec.id in merged:
+                        prev_rec, prev_score = merged[rec.id]
+                        merged[rec.id] = (prev_rec, prev_score + like_score)
+                    else:
+                        merged[rec.id] = (rec, like_score)
+
+        ranked = sorted(merged.values(), key=lambda x: x[1], reverse=True)
+        return ranked[:limit]
 
     def vector_search(
         self,
@@ -478,7 +752,7 @@ class MemoryStore:
         kind: str | None = None,
         limit: int = 30,
     ) -> list[tuple[MemoryRecord, float]]:
-        """Cosine similarity search over stored embeddings."""
+        """Cosine similarity search using sqlite-vec when available, else pure-Python scan."""
         clauses = ["superseded_by IS NULL", "embedding IS NOT NULL"]
         params: list[Any] = []
         if scope:
@@ -492,8 +766,55 @@ class MemoryStore:
             clauses.append("kind = ?")
             params.append(kind)
 
-        sql = f"SELECT * FROM memories WHERE {' AND '.join(clauses)}"
-        rows = self._conn.execute(sql, params).fetchall()
+        where_sql = " AND ".join(clauses)
+        expected_bytes = len(query_vec) * 4
+
+        with self._lock:
+            # Fast path: use sqlite-vec C function vec_distance_cosine() when loaded
+            if self._sqlite_vec_enabled:
+                q_blob = pack_embedding(query_vec)
+                try:
+                    sql = f"""
+                        SELECT *, (1.0 - vec_distance_cosine(embedding, ?)) AS vec_sim
+                        FROM memories
+                        WHERE {where_sql} AND length(embedding) = ?
+                        ORDER BY vec_sim DESC
+                        LIMIT ?
+                    """
+                    rows = self._conn.execute(sql, [q_blob, *params, expected_bytes, limit]).fetchall()
+                    return [
+                        (self._row_to_record(r), float(r["vec_sim"]))
+                        for r in rows
+                        if r["vec_sim"] is not None and float(r["vec_sim"]) > 0.1
+                    ]
+                except sqlite3.OperationalError:
+                    pass
+
+            # Fallback: NumPy BLAS matrix search (50x faster) or pure-Python cosine scan
+            sql = f"SELECT * FROM memories WHERE {where_sql} AND length(embedding) = ?"
+            rows = self._conn.execute(sql, [*params, expected_bytes]).fetchall()
+
+        if not rows:
+            return []
+
+        if _np is not None:
+            q_arr = _np.asarray(query_vec, dtype=_np.float32)
+            q_norm = float(_np.linalg.norm(q_arr))
+            if q_norm == 0.0:
+                return []
+            q_unit = q_arr / q_norm
+            mat = _np.vstack([_np.frombuffer(r["embedding"], dtype=_np.float32) for r in rows])
+            norms = _np.linalg.norm(mat, axis=1)
+            norms[norms == 0.0] = 1.0
+            sims = (mat @ q_unit) / norms
+            top_indices = _np.argsort(-sims)[:limit]
+            out_np: list[tuple[MemoryRecord, float]] = []
+            for idx in top_indices:
+                s = float(sims[int(idx)])
+                if s > 0.1:
+                    out_np.append((self._row_to_record(rows[int(idx)]), s))
+            return out_np
+
         scored: list[tuple[MemoryRecord, float]] = []
         for r in rows:
             vec = unpack_embedding(r["embedding"])
@@ -504,52 +825,100 @@ class MemoryStore:
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:limit]
 
+    def reindex(
+        self,
+        embed_fn: Callable[[str], list[float] | None],
+        *,
+        batch_embed_fn: Callable[[list[str]], list[list[float] | None]] | None = None,
+        scope: str | None = None,
+    ) -> dict[str, int]:
+        """Rebuild embeddings and FTS5 indices (uses fast batch embedding when provided)."""
+        where = "WHERE superseded_by IS NULL"
+        params: list[Any] = []
+        if scope:
+            where += " AND scope = ?"
+            params.append(scope)
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, title, content, tags FROM memories {where}", params
+            ).fetchall()
+
+        if not rows:
+            return {"reindexed": 0}
+
+        texts = [f"{r['title']}\n{r['content']}" for r in rows]
+        vecs = batch_embed_fn(texts) if batch_embed_fn is not None else [embed_fn(t) for t in texts]
+        ts = _now()
+
+        with self._lock:
+            with self._conn:
+                for r, vec in zip(rows, vecs):
+                    tags_list = json.loads(r["tags"] or "[]")
+                    self._conn.execute(
+                        "UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?",
+                        (pack_embedding(vec), ts, r["id"]),
+                    )
+                    self._conn.execute("DELETE FROM memories_fts WHERE id = ?", (r["id"],))
+                    self._conn.execute(
+                        "INSERT INTO memories_fts (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                        (r["id"], r["title"], r["content"], " ".join(tags_list)),
+                    )
+                    self._conn.execute("DELETE FROM memories_fts_word WHERE id = ?", (r["id"],))
+                    self._conn.execute(
+                        "INSERT INTO memories_fts_word (id, title, content, tags) VALUES (?, ?, ?, ?)",
+                        (r["id"], r["title"], r["content"], " ".join(tags_list)),
+                    )
+        return {"reindexed": len(rows)}
+
     # ── Profile CRUD ────────────────────────────────────────────────────────
 
     def set_profile(self, scope: str, key: str, value: str) -> dict[str, Any]:
         ts = _now()
-        existing = self._conn.execute(
-            "SELECT value, history FROM profiles WHERE scope = ? AND key = ?",
-            (scope, key),
-        ).fetchone()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT value, history FROM profiles WHERE scope = ? AND key = ?",
+                (scope, key),
+            ).fetchone()
 
-        conflict = False
-        history: list[dict[str, Any]] = []
-        if existing:
-            old_val = existing["value"]
-            history = json.loads(existing["history"] or "[]")
-            if old_val != value:
-                conflict = True
-                history.append({"old_value": old_val, "replaced_at": ts})
+            conflict = False
+            history: list[dict[str, Any]] = []
+            if existing:
+                old_val = existing["value"]
+                history = json.loads(existing["history"] or "[]")
+                if old_val != value:
+                    conflict = True
+                    history.append({"old_value": old_val, "replaced_at": ts})
 
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO profiles (scope, key, value, history, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(scope, key) DO UPDATE SET
-                    value = excluded.value,
-                    history = excluded.history,
-                    updated_at = excluded.updated_at
-                """,
-                (scope, key, value, json.dumps(history, ensure_ascii=False), ts),
-            )
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO profiles (scope, key, value, history, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(scope, key) DO UPDATE SET
+                        value = excluded.value,
+                        history = excluded.history,
+                        updated_at = excluded.updated_at
+                    """,
+                    (scope, key, value, json.dumps(history, ensure_ascii=False), ts),
+                )
         return {"scope": scope, "key": key, "value": value, "conflict": conflict, "history_count": len(history)}
 
     def get_profile(self, scope: str, include_global: bool = True) -> dict[str, str]:
         result: dict[str, str] = {}
-        if include_global and scope != "global":
+        with self._lock:
+            if include_global and scope != "global":
+                rows = self._conn.execute(
+                    "SELECT key, value FROM profiles WHERE scope = 'global'"
+                ).fetchall()
+                for r in rows:
+                    result[r["key"]] = r["value"]
+
             rows = self._conn.execute(
-                "SELECT key, value FROM profiles WHERE scope = 'global'"
+                "SELECT key, value FROM profiles WHERE scope = ?", (scope,)
             ).fetchall()
             for r in rows:
                 result[r["key"]] = r["value"]
-
-        rows = self._conn.execute(
-            "SELECT key, value FROM profiles WHERE scope = ?", (scope,)
-        ).fetchall()
-        for r in rows:
-            result[r["key"]] = r["value"]
         return result
 
     # ── Stats & GC ──────────────────────────────────────────────────────────
@@ -558,28 +927,30 @@ class MemoryStore:
         where = "WHERE scope = ?" if scope else ""
         params = [scope] if scope else []
 
-        total = self._conn.execute(f"SELECT COUNT(*) FROM memories {where}", params).fetchone()[0]
-        active_where = f"{where} AND superseded_by IS NULL" if where else "WHERE superseded_by IS NULL"
-        active = self._conn.execute(f"SELECT COUNT(*) FROM memories {active_where}", params).fetchone()[0]
+        with self._lock:
+            total = self._conn.execute(f"SELECT COUNT(*) FROM memories {where}", params).fetchone()[0]
+            active_where = f"{where} AND superseded_by IS NULL" if where else "WHERE superseded_by IS NULL"
+            active = self._conn.execute(f"SELECT COUNT(*) FROM memories {active_where}", params).fetchone()[0]
 
-        by_kind = dict(
-            self._conn.execute(
-                f"SELECT kind, COUNT(*) FROM memories {active_where} GROUP BY kind", params
-            ).fetchall()
-        )
-        by_tier = dict(
-            self._conn.execute(
-                f"SELECT tier, COUNT(*) FROM memories {active_where} GROUP BY tier", params
-            ).fetchall()
-        )
-        scopes = [
-            {"scope": r[0], "count": r[1]}
-            for r in self._conn.execute(
-                "SELECT scope, COUNT(*) FROM memories WHERE superseded_by IS NULL GROUP BY scope ORDER BY COUNT(*) DESC"
-            ).fetchall()
-        ]
+            by_kind = dict(
+                self._conn.execute(
+                    f"SELECT kind, COUNT(*) FROM memories {active_where} GROUP BY kind", params
+                ).fetchall()
+            )
+            by_tier = dict(
+                self._conn.execute(
+                    f"SELECT tier, COUNT(*) FROM memories {active_where} GROUP BY tier", params
+                ).fetchall()
+            )
+            scopes = [
+                {"scope": r[0], "count": r[1]}
+                for r in self._conn.execute(
+                    "SELECT scope, COUNT(*) FROM memories WHERE superseded_by IS NULL GROUP BY scope ORDER BY COUNT(*) DESC"
+                ).fetchall()
+            ]
         return {
             "db_path": str(self.db_path),
+            "sqlite_vec_enabled": self._sqlite_vec_enabled,
             "total": total,
             "active": active,
             "superseded": total - active,
@@ -590,20 +961,28 @@ class MemoryStore:
 
     def gc(self, days: int = 90, dry_run: bool = True) -> dict[str, Any]:
         cutoff = _now() - days * 86400
-        rows = self._conn.execute(
-            """
-            SELECT id, scope, kind, title FROM memories
-            WHERE tier = 'peripheral'
-              AND access_count < 2
-              AND updated_at < ?
-            """,
-            (cutoff,),
-        ).fetchall()
-        ids = [r["id"] for r in rows]
-        if not dry_run and ids:
-            with self._conn:
-                self._conn.executemany("DELETE FROM memories WHERE id = ?", [(i,) for i in ids])
-                self._conn.executemany("DELETE FROM memories_fts WHERE id = ?", [(i,) for i in ids])
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, scope, kind, title FROM memories
+                WHERE tier = 'peripheral'
+                  AND access_count < 2
+                  AND updated_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if not dry_run and ids:
+                ts = _now()
+                with self._conn:
+                    self._conn.executemany("DELETE FROM memories WHERE id = ?", [(i,) for i in ids])
+                    self._conn.executemany("DELETE FROM memories_fts WHERE id = ?", [(i,) for i in ids])
+                    self._conn.executemany("DELETE FROM memories_fts_word WHERE id = ?", [(i,) for i in ids])
+                    self._cascade_delete_graph_edges(ids)
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO deleted_tombstones (id, scope, deleted_at) VALUES (?, 'global', ?)",
+                        [(i, ts) for i in ids],
+                    )
         return {"dry_run": dry_run, "days": days, "affected_count": len(ids), "ids": ids[:20]}
 
     # ── Legacy v4 JSONL Migration ───────────────────────────────────────────

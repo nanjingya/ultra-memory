@@ -18,10 +18,31 @@ from typing import Any
 # ── Sanitization & Feedback-Loop Protection ─────────────────────────────────
 
 _SENSITIVE_PATTERNS = [
+    # Private key blocks
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    # Key=Value credentials
     (re.compile(r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+"), r"\1=[REDACTED]"),
     (re.compile(r"(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[=:]\s*\S+"), r"\1=[REDACTED]"),
     (re.compile(r"(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
-    (re.compile(r"\b(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,})\b"), "[REDACTED_TOKEN]"),
+    # Well-known token prefixes: OpenAI/MiniMax/Anthropic (sk-*), GitHub (ghp_/gho_/github_pat_),
+    # npm (npm_), Google (AIza), AWS (AKIA), Slack (xoxb-/xoxp-)
+    (
+        re.compile(
+            r"\b("
+            r"sk-[A-Za-z0-9_\-]{20,}"
+            r"|npm_[A-Za-z0-9]{20,}"
+            r"|gh[pou]_[A-Za-z0-9]{20,}"
+            r"|github_pat_[A-Za-z0-9_]{20,}"
+            r"|AIza[A-Za-z0-9_\-]{30,}"
+            r"|AKIA[0-9A-Z]{16}"
+            r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
+            r")\b"
+        ),
+        "[REDACTED_TOKEN]",
+    ),
 ]
 
 _INJECTION_PATTERNS = [
@@ -94,7 +115,6 @@ def _hash_ngram_embedding(text: str, dim: int = 128) -> list[float]:
         return vec
 
     grams: list[str] = []
-    # Word tokens + character 2-grams and 3-grams
     grams.extend(re.findall(r"[a-z0-9_.\-]{2,}", norm_text))
     compact = re.sub(r"\s+", "", norm_text)
     for n in (2, 3):
@@ -142,6 +162,64 @@ def _get_fastembed_embedding(text: str) -> list[float] | None:
         return None
 
 
+def get_embedding_backend_name() -> str:
+    """Identify the active embedding backend for diagnostics/reindex."""
+    if os.environ.get("ULTRA_MEMORY_EMBED_URL", "").strip() and os.environ.get("ULTRA_MEMORY_EMBED_MODEL", "").strip():
+        return f"http:{os.environ['ULTRA_MEMORY_EMBED_MODEL'].strip()}"
+    if _get_fastembed_embedding("probe") is not None:
+        return "fastembed-onnx"
+    return "hash-ngram-128"
+
+
+def get_embeddings_batch(texts: list[str]) -> list[list[float] | None]:
+    """Batch embedding computation: HTTP API (chunks of 64) -> fastembed batch -> hash vector."""
+    if not texts:
+        return []
+
+    embed_url = os.environ.get("ULTRA_MEMORY_EMBED_URL", "").strip()
+    embed_model = os.environ.get("ULTRA_MEMORY_EMBED_MODEL", "").strip()
+    if embed_url and embed_model:
+        api_key = os.environ.get("ULTRA_MEMORY_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
+        url = embed_url.rstrip("/")
+        if not url.endswith("/embeddings"):
+            url = f"{url}/embeddings"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        out: list[list[float] | None] = []
+        ok = True
+        for start in range(0, len(texts), 64):
+            chunk = [t[:4000] or " " for t in texts[start : start + 64]]
+            payload = json.dumps({"model": embed_model, "input": chunk}).encode("utf-8")
+            try:
+                req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
+                    if len(items) == len(chunk):
+                        out.extend([float(x) for x in it["embedding"]] for it in items)
+                    else:
+                        ok = False
+                        break
+            except Exception:
+                ok = False
+                break
+        if ok and len(out) == len(texts):
+            return out
+
+    # Probe / batch via local fastembed ONNX if available
+    if _get_fastembed_embedding("probe") is not None and _FASTEMBED_MODEL is not None:
+        try:
+            vecs = list(_FASTEMBED_MODEL.embed([t[:2000] or " " for t in texts]))
+            if len(vecs) == len(texts):
+                return [[float(x) for x in v] for v in vecs]
+        except Exception:
+            pass
+
+    return [_hash_ngram_embedding(t) for t in texts]
+
+
 def get_embedding(text: str) -> list[float] | None:
     """Compute embedding: HTTP API -> local ONNX (fastembed) -> zero-dep hash vector."""
     embed_url = os.environ.get("ULTRA_MEMORY_EMBED_URL", "").strip()
@@ -174,6 +252,89 @@ def get_embedding(text: str) -> list[float] | None:
     return _hash_ngram_embedding(text)
 
 
+def _llm_chat_json(prompt: str, *, temperature: float = 0.0, timeout: int = 15) -> str | None:
+    """Shared OpenAI-compatible chat completion helper."""
+    llm_url = os.environ.get("ULTRA_MEMORY_LLM_URL", "").strip()
+    llm_model = os.environ.get("ULTRA_MEMORY_LLM_MODEL", "").strip()
+    if not llm_url or not llm_model:
+        return None
+
+    api_key = os.environ.get("ULTRA_MEMORY_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
+    url = llm_url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = f"{url}/chat/completions"
+
+    payload = json.dumps(
+        {
+            "model": llm_model,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data["choices"][0]["message"]["content"])
+    except Exception:
+        return None
+
+
+def analyze_memory_llm(
+    new_text: str,
+    candidates: list[tuple[str, str]],
+) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """Single combined LLM call to both arbitrate conflicts AND extract graph triples.
+
+    Cuts write-path LLM round-trips in half (from 2 sequential calls to 1).
+    Returns (conflicting_ids, triples).
+    """
+    if not os.environ.get("ULTRA_MEMORY_LLM_URL", "").strip() or not os.environ.get("ULTRA_MEMORY_LLM_MODEL", "").strip():
+        return [], []
+
+    cand_block = "\n".join(f"- {cid}: {ctext[:200]}" for cid, ctext in candidates[:5]) or "(none)"
+    prompt = (
+        "Analyze the NEW engineering memory below and return ONLY a JSON object with two keys:\n"
+        '1. "conflicts": array of EXISTING memory IDs directly contradicted or replaced by NEW ([] if none).\n'
+        '2. "triples": array of [subject, predicate, object] knowledge graph triples from NEW (at most 5, [] if none).\n\n'
+        f"NEW:\n{new_text[:800]}\n\nEXISTING:\n{cand_block}\n\nJSON object:"
+    )
+    msg = _llm_chat_json(prompt, temperature=0.0, timeout=15)
+    if not msg:
+        return [], []
+
+    try:
+        match = re.search(r"\{.*\}", msg, re.DOTALL)
+        if not match:
+            return [], []
+        parsed = json.loads(match.group(0))
+        valid_ids = {cid for cid, _ in candidates}
+        raw_conflicts = parsed.get("conflicts") or []
+        conflicts = [i for i in raw_conflicts if isinstance(i, str) and i in valid_ids]
+
+        triples: list[tuple[str, str, str]] = []
+        for item in parsed.get("triples") or []:
+            if isinstance(item, list) and len(item) == 3:
+                s, p, o = str(item[0]).strip(), str(item[1]).strip().lower(), str(item[2]).strip()
+                if s and p and o and s.lower() != o.lower():
+                    triples.append((s, p, o))
+        return conflicts, triples[:5]
+    except Exception:
+        return [], []
+
+
+def detect_semantic_conflict_llm(new_text: str, candidates: list[tuple[str, str]]) -> list[str]:
+    """Detect implicit semantic conflicts via LLM (kept for backward compatibility)."""
+    if not candidates:
+        return []
+    conflicts, _ = analyze_memory_llm(new_text, candidates)
+    return conflicts
+
+
 def extract_memories_from_text(raw_text: str) -> list[dict[str, Any]]:
     """Extract structured high-signal memories from raw transcript/summary.
 
@@ -184,101 +345,27 @@ def extract_memories_from_text(raw_text: str) -> list[dict[str, Any]]:
     if len(cleaned) < 20:
         return []
 
-    llm_url = os.environ.get("ULTRA_MEMORY_LLM_URL", "").strip()
-    llm_model = os.environ.get("ULTRA_MEMORY_LLM_MODEL", "").strip()
-    if llm_url and llm_model:
-        extracted = _extract_via_llm(cleaned, llm_url, llm_model)
-        if extracted:
-            return extracted
-
-    return _extract_via_rules(cleaned)
-
-
-def _extract_via_llm(text: str, llm_url: str, model: str) -> list[dict[str, Any]]:
-    api_key = os.environ.get("ULTRA_MEMORY_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
-    url = llm_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-
     prompt = (
         "Extract only durable, high-signal engineering memories from the text below.\n"
         "Return a JSON array of objects with fields: kind (one of: decision, lesson, preference, fact, episode), "
         "title (<=80 chars), content (concise), tags (array of short strings).\n"
         "Skip trivial file reads or ephemeral chatter. Return [] if nothing durable.\n\n"
-        f"TEXT:\n{text[:6000]}"
+        f"TEXT:\n{cleaned[:6000]}"
     )
-    payload = json.dumps(
-        {
-            "model": model,
-            "temperature": 0.1,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    try:
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            msg = data["choices"][0]["message"]["content"]
+    msg = _llm_chat_json(prompt, temperature=0.1, timeout=15)
+    if msg:
+        try:
             match = re.search(r"\[.*\]", msg, re.DOTALL)
             if match:
                 items = json.loads(match.group(0))
                 if isinstance(items, list):
-                    return [i for i in items if isinstance(i, dict) and i.get("content")]
-    except Exception:
-        pass
-    return []
+                    valid = [i for i in items if isinstance(i, dict) and i.get("content")]
+                    if valid:
+                        return valid
+        except Exception:
+            pass
 
-
-def detect_semantic_conflict_llm(new_text: str, candidates: list[tuple[str, str]]) -> list[str]:
-    """Use configured LLM to detect implicit semantic conflicts against existing memories.
-
-    Returns a list of candidate IDs that are contradicted/superseded by new_text.
-    """
-    llm_url = os.environ.get("ULTRA_MEMORY_LLM_URL", "").strip()
-    llm_model = os.environ.get("ULTRA_MEMORY_LLM_MODEL", "").strip()
-    if not llm_url or not llm_model or not candidates:
-        return []
-
-    api_key = os.environ.get("ULTRA_MEMORY_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
-    url = llm_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-
-    cand_lines = "\n".join(f"- {cid}: {ctext[:200]}" for cid, ctext in candidates[:5])
-    prompt = (
-        "You are a memory conflict arbiter. Given a NEW memory and EXISTING memories, "
-        "return a JSON array of EXISTING memory IDs that are directly contradicted or replaced by the NEW memory. "
-        "Return [] if none conflict.\n\n"
-        f"NEW:\n{new_text[:400]}\n\nEXISTING:\n{cand_lines}\n\nJSON array of conflicting IDs:"
-    )
-    payload = json.dumps(
-        {
-            "model": llm_model,
-            "temperature": 0.0,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    try:
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            msg = data["choices"][0]["message"]["content"]
-            match = re.search(r"\[.*?\]", msg, re.DOTALL)
-            if match:
-                ids = json.loads(match.group(0))
-                valid_set = {cid for cid, _ in candidates}
-                return [i for i in ids if isinstance(i, str) and i in valid_set]
-    except Exception:
-        pass
-    return []
+    return _extract_via_rules(cleaned)
 
 
 def _extract_via_rules(text: str) -> list[dict[str, Any]]:

@@ -1,10 +1,11 @@
-"""ultra-memory v5.0 — Cross-Agent Local Cognitive Memory System."""
+"""ultra-memory v5.3 — Cross-Agent Local Cognitive Memory System."""
 
-__version__ = "5.0.0"
+__version__ = "5.3.0"
 
-from .scope import detect_scope, normalize_scope
-from .store import MemoryStore, MemoryRecord
 from .engine import MemoryEngine
+from .integrations import UltraMemoryLangChain, UltraMemoryLangGraphStore, UltraMemoryToolkit
+from .scope import detect_scope, normalize_scope
+from .store import MemoryRecord, MemoryStore
 
 __all__ = [
     "__version__",
@@ -13,4 +14,7 @@ __all__ = [
     "MemoryStore",
     "MemoryRecord",
     "MemoryEngine",
+    "UltraMemoryToolkit",
+    "UltraMemoryLangChain",
+    "UltraMemoryLangGraphStore",
 ]

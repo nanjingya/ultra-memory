@@ -1,0 +1,21 @@
+# Smithery MCP Marketplace configuration
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      memoryHome:
+        type: string
+        description: Optional directory path for ultra-memory SQLite storage
+      syncKey:
+        type: string
+        description: Optional passphrase for encrypted multi-device sync
+  commandFunction: |-
+    (config) => ({
+      command: 'python3',
+      args: ['-m', 'ultra_memory', 'mcp'],
+      env: {
+        ...(config.memoryHome ? { ULTRA_MEMORY_HOME: config.memoryHome } : {}),
+        ...(config.syncKey ? { ULTRA_MEMORY_SYNC_KEY: config.syncKey } : {})
+      }
+    })

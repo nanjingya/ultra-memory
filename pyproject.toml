@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ultra-memory"
-version = "5.0.0"
+version = "5.3.0"
 description = "Cross-Agent Local Cognitive Memory System — SQLite FTS5 + Hybrid RRF + Zero-Config Hooks + MCP"
 readme = "README.md"
 license = { text = "MIT" }

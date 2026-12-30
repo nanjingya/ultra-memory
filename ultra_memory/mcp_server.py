@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import __version__
@@ -102,11 +102,26 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_forget",
-        "description": "Delete an outdated or incorrect memory by ID.",
+        "description": "Delete an outdated or incorrect memory by ID (also cleans up associated graph edges).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "Memory record ID (e.g. mem_xxxxxxxxxxxx)"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "memory_update",
+        "description": "Update an existing memory in place by ID while preserving its ID, access history, and refreshing embeddings/graph edges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Memory record ID to update"},
+                "title": {"type": "string", "description": "Updated title (optional)"},
+                "content": {"type": "string", "description": "Updated content (optional)"},
+                "kind": {"type": "string", "enum": list(MEMORY_KINDS), "description": "Updated kind (optional)"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Updated tags (optional)"},
             },
             "required": ["id"],
         },
@@ -124,17 +139,57 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_graph_query",
         "description": (
-            "Query the Temporal Knowledge Graph for entity relations, including optional "
-            "point-in-time (`as_of` unix timestamp) historical state lookup."
+            "Query & reason over the 4-Timestamp Bi-Temporal & Causal Knowledge Graph: "
+            "modes include 'edges' (bi-temporal lookup), 'path' (BFS shortest path between entity & target), "
+            "'causes' (multi-hop root-cause & fix lineage), 'timeline' (chronological history), and 'alias' (register alias)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "entity": {"type": "string", "description": "Optional entity name filter"},
-                "as_of": {"type": "number", "description": "Optional Unix timestamp for point-in-time query"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["edges", "path", "causes", "timeline", "alias"],
+                    "default": "edges",
+                },
+                "entity": {"type": "string", "description": "Source/subject entity name (or alias when mode=alias)"},
+                "target": {"type": "string", "description": "Target entity (for mode=path) or canonical name (for mode=alias)"},
+                "as_of": {"type": "number", "description": "Optional system transaction timestamp"},
+                "event_as_of": {"type": "number", "description": "Optional real-world event timestamp"},
+                "edge_type": {"type": "string", "enum": ["relation", "causal"], "description": "Filter by relation or causal edge"},
                 "scope": {"type": "string", "description": "Optional scope override"},
                 "limit": {"type": "integer", "default": 30},
             },
+        },
+    },
+    {
+        "name": "memory_compile_rules",
+        "description": (
+            "Compile high-confidence preferences, decisions, and bug lessons into reusable procedural rules "
+            "(Markdown), optionally writing idempotently into AGENTS.md or CLAUDE.md."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "Optional scope override"},
+                "target_file": {"type": "string", "description": "Optional path to inject managed rules block (e.g. AGENTS.md)"},
+                "max_rules": {"type": "integer", "default": 20},
+                "exclude_stale": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "memory_sync",
+        "description": (
+            "Conflict-free (CRDT / LWW + tombstone) multi-device & team sync via a shared Git / Cloud folder, "
+            "with optional authenticated passphrase encryption."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sync_dir": {"type": "string", "description": "Directory path for bidirectional sync bundle"},
+                "scope": {"type": "string", "description": "Optional scope filter"},
+            },
+            "required": ["sync_dir"],
         },
     },
 ]
@@ -249,19 +304,76 @@ class MCPHandler:
             deleted = self.engine.store.delete(args["id"])
             return self._text_result(json.dumps({"id": args["id"], "deleted": deleted}))
 
+        if name == "memory_update":
+            res = self.engine.update_memory(
+                args["id"],
+                title=args.get("title"),
+                content=args.get("content"),
+                kind=args.get("kind"),
+                tags=args.get("tags"),
+            )
+            return self._text_result(json.dumps(res, ensure_ascii=False, indent=2))
+
         if name == "memory_stats":
             st = self.engine.store.stats(scope=args.get("scope"))
             return self._text_result(json.dumps(st, ensure_ascii=False, indent=2))
 
         if name == "memory_graph_query":
             resolved_scope = self.engine.resolve_scope(scope=args.get("scope"))
+            mode = args.get("mode", "edges")
+            if mode == "path":
+                path_res = self.engine.graph.find_path(
+                    resolved_scope,
+                    str(args.get("entity", "")),
+                    str(args.get("target", "")),
+                    max_hops=min(6, int(args.get("limit", 4))),
+                )
+                return self._text_result(json.dumps(path_res, ensure_ascii=False, indent=2))
+            if mode == "causes":
+                causes = self.engine.graph.trace_causes(resolved_scope, str(args.get("entity", "")))
+                return self._text_result(json.dumps(causes, ensure_ascii=False, indent=2))
+            if mode == "timeline":
+                tl = self.engine.graph.entity_timeline(
+                    resolved_scope, str(args.get("entity", "")), limit=int(args.get("limit", 50))
+                )
+                return self._text_result(json.dumps(tl, ensure_ascii=False, indent=2))
+            if mode == "alias":
+                al = self.engine.graph.register_alias(
+                    resolved_scope, str(args.get("entity", "")), str(args.get("target", ""))
+                )
+                return self._text_result(json.dumps(al, ensure_ascii=False, indent=2))
+
             edges = self.engine.graph.query_as_of(
                 scope=resolved_scope,
                 entity=args.get("entity"),
                 as_of=args.get("as_of"),
+                event_as_of=args.get("event_as_of"),
+                edge_type=args.get("edge_type"),
                 limit=int(args.get("limit", 30)),
             )
             return self._text_result(json.dumps(edges, ensure_ascii=False, indent=2))
+
+        if name == "memory_compile_rules":
+            res = self.engine.compile_rules(
+                scope=args.get("scope"),
+                target_file=args.get("target_file"),
+                max_rules=int(args.get("max_rules", 20)),
+                exclude_stale=bool(args.get("exclude_stale", True)),
+            )
+            return self._text_result(json.dumps(res, ensure_ascii=False, indent=2))
+
+        if name == "memory_sync":
+            import os
+            from .sync import sync_bidirectional_dir
+
+            pw = os.environ.get("ULTRA_MEMORY_SYNC_KEY", "").strip() or None
+            res = sync_bidirectional_dir(
+                self.engine,
+                args["sync_dir"],
+                scope=args.get("scope"),
+                passphrase=pw,
+            )
+            return self._text_result(json.dumps(res, ensure_ascii=False, indent=2))
 
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
@@ -312,8 +424,10 @@ def run_stdio(engine: MemoryEngine | None = None) -> None:
             sys.stdout.flush()
 
 
-def run_http(host: str = "127.0.0.1", port: int = 3200, engine: MemoryEngine | None = None) -> None:
-    """Run MCP Streamable HTTP server (POST /mcp, GET /health)."""
+def create_http_server(
+    host: str = "127.0.0.1", port: int = 3200, engine: MemoryEngine | None = None
+) -> ThreadingHTTPServer:
+    """Create a configured MCP Streamable HTTP server instance (POST /mcp, GET /health)."""
     handler = MCPHandler(engine)
 
     class _HTTPHandler(BaseHTTPRequestHandler):
@@ -357,7 +471,12 @@ def run_http(host: str = "127.0.0.1", port: int = 3200, engine: MemoryEngine | N
             self.end_headers()
             self.wfile.write(body)
 
-    server = HTTPServer((host, port), _HTTPHandler)
+    return ThreadingHTTPServer((host, port), _HTTPHandler)
+
+
+def run_http(host: str = "127.0.0.1", port: int = 3200, engine: MemoryEngine | None = None) -> None:
+    """Run MCP Streamable HTTP server (POST /mcp, GET /health)."""
+    server = create_http_server(host=host, port=port, engine=engine)
     print(f"[ultra-memory] MCP HTTP server listening on http://{host}:{port}/mcp", file=sys.stderr)
     try:
         server.serve_forever()

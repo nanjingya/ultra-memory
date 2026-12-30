@@ -20,4 +20,4 @@ jobs:
       - name: Run v5 unit tests
         run: python3 -m unittest tests.test_v5 -v
       - name: Run benchmark sanity check
-        run: PYTHONPATH=. python3 benchmarks/run_bench.py
+        run: PYTHONPATH=. python3 benchmarks/run_bench.py && PYTHONPATH=. python3 benchmarks/eval_public.py

@@ -1,7 +1,7 @@
 {
   "name": "ultra-memory",
-  "version": "5.0.0",
-  "description": "Cross-Agent Local Cognitive Memory System — SQLite FTS5 + Hybrid RRF + Zero-Config Hooks + MCP",
+  "version": "5.3.0",
+  "description": "Cross-Agent Local Cognitive Memory System — SQLite FTS5 + Temporal Graph + Code-Drift Detection + MCP",
   "keywords": [
     "ai",
     "memory",
@@ -49,22 +49,14 @@
     "url": "git+https://github.com/nanjingya/ultra-memory.git"
   },
   "bin": {
-    "ultra-memory": "scripts/mcp-server.js",
-    "ultra-memory-init": "scripts/init.py",
-    "ultra-memory-log": "scripts/log_op.py",
-    "ultra-memory-recall": "scripts/recall.py",
-    "ultra-memory-summarize": "scripts/summarize.py",
-    "ultra-memory-restore": "scripts/restore.py",
-    "ultra-memory-knowledge": "scripts/log_knowledge.py",
-    "ultra-memory-extract-facts": "scripts/extract_facts.py",
-    "ultra-memory-evolve": "scripts/evolve_profile.py",
-    "ultra-memory-manage": "scripts/manage.py",
-    "ultra-memory-hook": "scripts/hook_capture.py"
+    "ultra-memory": "scripts/mcp-server.js"
   },
   "scripts": {
-    "test": "python3 -m unittest discover -s tests -v",
+    "test": "python3 -m unittest tests.test_v5 -v",
+    "bench": "PYTHONPATH=. python3 benchmarks/run_bench.py",
     "start": "python3 -m ultra_memory mcp",
-    "server": "python3 -m ultra_memory mcp --http --port 3200"
+    "server": "python3 -m ultra_memory mcp --http --port 3200",
+    "ui": "python3 -m ultra_memory ui --port 3210"
   },
   "engines": {
     "node": ">=18.0.0",
@@ -76,9 +68,12 @@
     "win32"
   ],
   "files": [
-    "ultra_memory/",
+    "ultra_memory/**/*.py",
+    "!ultra_memory/**/__pycache__/**",
     "pyproject.toml",
-    "scripts/",
+    "server.json",
+    "smithery.yaml",
+    "scripts/mcp-server.js",
     ".claude/settings.json",
     "SKILL.md",
     "README.md",
@@ -113,12 +108,11 @@
       ]
     },
     "layer": {
-      "1": "ops.jsonl — 操作日志层（append-only）",
-      "2": "summary.md — 会话摘要层（里程碑压缩）",
-      "3": "semantic/ — 跨会话语义层（知识库+实体索引）",
-      "4": "entities.jsonl — 结构化实体索引（7类实体）",
-      "5": "tfidf_cache.json — 向量语义层（TF-IDF/sentence-transformers）",
-      "6": "evolution/ — 自我进化层（事实提取+矛盾检测+遗忘）"
+      "1": "SQLite WAL + FTS5 trigram — ACID full-text & short-token hybrid search",
+      "2": "Embeddings — External API / Local ONNX (fastembed) / zero-dep hash vector + optional sqlite-vec",
+      "3": "Temporal Knowledge Graph — 2-hop traversal & point-in-time as_of queries",
+      "4": "Code-Drift Detector — workspace file hash snapshots & STALE warnings",
+      "5": "Zero-Config Hooks & Web UI — SessionStart / PreCompact / Stop + two-way Markdown sync"
     }
   }
 }

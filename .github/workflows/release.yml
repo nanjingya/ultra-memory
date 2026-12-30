@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run full test & benchmark suite
+        run: |
+          python3 -m unittest tests.test_v5 -v
+          PYTHONPATH=. python3 benchmarks/run_bench.py
+          PYTHONPATH=. python3 benchmarks/eval_public.py
+      - name: Build Python sdist & wheel
+        run: |
+          pip install build
+          python3 -m build
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+      - name: Publish to PyPI (Trusted Publishing)
+        if: vars.ENABLE_PYPI_PUBLISH == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
